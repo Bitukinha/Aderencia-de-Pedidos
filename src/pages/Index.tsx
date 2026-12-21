@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { MonthDashboard } from "@/components/MonthDashboard";
 import { Footer } from "@/components/Footer";
 import { ComparisonChart } from "@/components/ComparisonChart";
@@ -43,7 +43,10 @@ const Index = () => {
   const [orders, setOrders] = useState<DelayedOrder[]>(initialOrders);
   const [activeMeses, setActiveMeses] = useState<MesType[]>(MESES_INICIAIS);
   const [selectedAno, setSelectedAno] = useState<number>(hoje.getFullYear());
-  const [noPrazo, setNoPrazo] = useState<Record<string, number>>({});
+  // Pedidos no prazo "extra" por mês, gravados na tabela no_prazo_extra.
+  // Chave "Mês-ano" (ex.: "Dezembro-2026").
+  const [noPrazoExtra, setNoPrazoExtra] = useState<Record<string, number>>({});
+  const timersExtra = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   const periodStart = activeMeses[0];
   const periodEnd = activeMeses[activeMeses.length - 1];
@@ -67,6 +70,14 @@ const Index = () => {
   const [filterProduto, setFilterProduto] = useState("");
   const [filterMotivo, setFilterMotivo] = useState("");
   const [filterSegmento, setFilterSegmento] = useState("");
+
+  // Para o comparativo: as chaves "Mês-ano" de todos os anos e, sem o ano,
+  // os meses do ano selecionado.
+  const noPrazo = useMemo(() => {
+    const r: Record<string, number> = { ...noPrazoExtra };
+    for (const m of MESES) r[m] = noPrazoExtra[`${m}-${selectedAno}`] ?? 0;
+    return r;
+  }, [noPrazoExtra, selectedAno]);
 
   const anos = useMemo(
     () => [...new Set([...orders.map(o => o.ano), hoje.getFullYear()])].sort(),
@@ -146,6 +157,19 @@ const Index = () => {
           toast.error(`Não foi possível carregar os pedidos: ${msgErro(e)}`);
         }
       })();
+      (async () => {
+        try {
+          const { data, error } = await (supabase as any).from("no_prazo_extra").select("ano, mes, quantidade");
+          if (error) throw error;
+          const r: Record<string, number> = {};
+          for (const row of (data ?? []) as { ano: number; mes: string; quantidade: number }[]) {
+            r[`${row.mes}-${row.ano}`] = row.quantidade;
+          }
+          setNoPrazoExtra(r);
+        } catch (e) {
+          toast.error(`Não foi possível carregar os pedidos no prazo (extra): ${msgErro(e)}`);
+        }
+      })();
   }, []);
 
   // Editar e excluir usam o id do pedido. Antes usavam a posição na lista
@@ -182,8 +206,23 @@ const Index = () => {
     toast.success("Pedido excluído");
   };
 
+  // Atualiza na hora e grava no banco 0,8 s depois da última tecla.
   const handleNoPrazoChange = (mes: MesType, value: number) => {
-    setNoPrazo((prev) => ({ ...prev, [mes]: value }));
+    const ano = selectedAno;
+    const quantidade = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    const chave = `${mes}-${ano}`;
+    setNoPrazoExtra((prev) => ({ ...prev, [chave]: quantidade }));
+    clearTimeout(timersExtra.current[chave]);
+    timersExtra.current[chave] = setTimeout(async () => {
+      try {
+        const { error } = await (supabase as any)
+          .from("no_prazo_extra")
+          .upsert({ ano, mes, quantidade, updated_at: new Date().toISOString() }, { onConflict: "ano,mes" });
+        if (error) throw error;
+      } catch (e) {
+        toast.error(`Pedidos no prazo (extra) de ${mes} não foram salvos: ${msgErro(e)}`);
+      }
+    }, 800);
   };
 
   const openEdit = (order: DelayedOrder, globalIndex: number) => {
