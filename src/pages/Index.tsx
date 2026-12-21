@@ -14,15 +14,36 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useSegmentos } from "@/hooks/useSegmentos";
 import nutrimilhoLogo from "@/assets/nutrimilho-logo.png";
+import { toast } from "sonner";
+
+// Abre a tela no mês atual (e no anterior, para o comparativo).
+const hoje = new Date();
+const MES_ATUAL = MESES[hoje.getMonth()];
+const MESES_INICIAIS: MesType[] =
+  hoje.getMonth() > 0 ? [MESES[hoje.getMonth() - 1], MES_ATUAL] : [MES_ATUAL];
+
+/** Campos gravados na tabela (sem o id, que o banco gera). */
+function paraBanco(o: DelayedOrder) {
+  const { id: _id, ...campos } = o;
+  return campos;
+}
+
+function msgErro(e: unknown) {
+  const msg = e && typeof e === "object" && "message" in e ? String((e as { message: unknown }).message) : "";
+  if (!msg || /fetch|network|load failed/i.test(msg)) {
+    return "sem conexão com o servidor. Confira a internet e tente de novo.";
+  }
+  return msg;
+}
 
 const Index = () => {
   const { segmentos } = useSegmentos();
 
   const [exporting, setExporting] = useState(false);
   const [orders, setOrders] = useState<DelayedOrder[]>(initialOrders);
-  const [activeMeses, setActiveMeses] = useState<MesType[]>(["Janeiro", "Fevereiro"]);
-  const [selectedAno, setSelectedAno] = useState<number>(2026);
-  const [noPrazo, setNoPrazo] = useState<Record<string, number>>({ Janeiro: 0, Fevereiro: 0 });
+  const [activeMeses, setActiveMeses] = useState<MesType[]>(MESES_INICIAIS);
+  const [selectedAno, setSelectedAno] = useState<number>(hoje.getFullYear());
+  const [noPrazo, setNoPrazo] = useState<Record<string, number>>({});
 
   const periodStart = activeMeses[0];
   const periodEnd = activeMeses[activeMeses.length - 1];
@@ -47,7 +68,10 @@ const Index = () => {
   const [filterMotivo, setFilterMotivo] = useState("");
   const [filterSegmento, setFilterSegmento] = useState("");
 
-  const anos = useMemo(() => [...new Set(orders.map(o => o.ano))].sort(), [orders]);
+  const anos = useMemo(
+    () => [...new Set([...orders.map(o => o.ano), hoje.getFullYear()])].sort(),
+    [orders],
+  );
   const availableMeses = MESES.filter((m) => !activeMeses.includes(m));
 
   // Filtered orders
@@ -71,26 +95,39 @@ const Index = () => {
     try { await exportToPdf(); } finally { setExporting(false); }
   };
 
-  const handleAdd = async (order: DelayedOrder) => {
-    setOrders((prev) => [...prev, order]);
+  // Grava primeiro e só mostra o pedido na tela se o banco confirmar; em caso
+  // de erro avisa e devolve false para o formulário continuar aberto.
+  const handleAdd = async (order: DelayedOrder): Promise<boolean> => {
+    try {
+      const { data, error } = await supabase
+        .from("delayed_orders")
+        .insert([paraBanco(order)])
+        .select("id")
+        .single();
+      if (error) throw error;
+      setOrders((prev) => [...prev, { ...order, id: (data as { id: number } | null)?.id }]);
+    } catch (e) {
+      toast.error(`Pedido não foi salvo: ${msgErro(e)}`);
+      return false;
+    }
+    if (order.ano !== selectedAno) setSelectedAno(order.ano);
     if (!activeMeses.includes(order.mes)) {
       setActiveMeses((prev) => [...prev, order.mes].sort((a, b) => MESES.indexOf(a) - MESES.indexOf(b)));
-      setNoPrazo((prev) => ({ ...prev, [order.mes]: prev[order.mes] ?? 0 }));
     }
-    if (import.meta.env.VITE_SUPABASE_URL) {
-      try { await supabase.from("delayed_orders").insert([order]); } catch { /* silently ignore */ }
-    }
+    toast.success(`Pedido salvo em ${order.mes}/${order.ano}`);
+    return true;
   };
 
   useEffect(() => {
     // If Supabase is configured, try to fetch orders from the `delayed_orders` table
-    if (import.meta.env.VITE_SUPABASE_URL) {
-      (async () => {
+    (async () => {
         try {
-          const { data, error } = await supabase.from("delayed_orders").select("*");
-          if (!error && data) {
+          const { data, error } = await supabase.from("delayed_orders").select("*").order("id");
+          if (error) throw error;
+          if (data) {
             // map rows to DelayedOrder shape if necessary
             const rows = data.map((r: any) => ({
+              id: r.id,
               numero: r.numero || "SN",
               cliente: r.cliente,
               produto: r.produto,
@@ -106,38 +143,43 @@ const Index = () => {
             setOrders(rows);
           }
         } catch (e) {
-          // ignore and keep initial data
+          toast.error(`Não foi possível carregar os pedidos: ${msgErro(e)}`);
         }
       })();
-    }
   }, []);
 
-  const handleEdit = async (order: DelayedOrder) => {
-    if (editingOrder === null) return;
-    setOrders((prev) => prev.map((o, i) => (i === editingOrder.index ? order : o)));
-    if (import.meta.env.VITE_SUPABASE_URL) {
-      try {
-        await supabase.from("delayed_orders")
-          .update(order)
-          .eq("cliente", editingOrder.order.cliente)
-          .eq("dataPrevista", editingOrder.order.dataPrevista);
-      } catch { /* silently ignore */ }
+  // Editar e excluir usam o id do pedido. Antes usavam a posição na lista
+  // filtrada contra a lista completa (com filtro ativo pegava o pedido errado)
+  // e, no banco, cliente + data prevista (que pode casar com vários pedidos).
+  const handleEdit = async (order: DelayedOrder): Promise<boolean> => {
+    const id = editingOrder?.order.id;
+    if (id === undefined) return false;
+    try {
+      const { error } = await supabase.from("delayed_orders").update(paraBanco(order)).eq("id", id);
+      if (error) throw error;
+    } catch (e) {
+      toast.error(`Alteração não foi salva: ${msgErro(e)}`);
+      return false;
     }
+    setOrders((prev) => prev.map((o) => (o.id === id ? { ...order, id } : o)));
     setEditingOrder(null);
+    toast.success("Pedido atualizado");
+    return true;
   };
 
   const handleDelete = async (index: number) => {
-    if (!window.confirm("Confirmar exclusão deste pedido?")) return;
-    const order = orders[index];
-    setOrders((prev) => prev.filter((_, i) => i !== index));
-    if (import.meta.env.VITE_SUPABASE_URL && order) {
-      try {
-        await supabase.from("delayed_orders")
-          .delete()
-          .eq("cliente", order.cliente)
-          .eq("dataPrevista", order.dataPrevista);
-      } catch { /* silently ignore */ }
+    const order = filteredOrders[index];
+    if (order?.id === undefined) return;
+    if (!window.confirm(`Confirmar exclusão do pedido de ${order.cliente}?`)) return;
+    try {
+      const { error } = await supabase.from("delayed_orders").delete().eq("id", order.id);
+      if (error) throw error;
+    } catch (e) {
+      toast.error(`Pedido não foi excluído: ${msgErro(e)}`);
+      return;
     }
+    setOrders((prev) => prev.filter((o) => o.id !== order.id));
+    toast.success("Pedido excluído");
   };
 
   const handleNoPrazoChange = (mes: MesType, value: number) => {
@@ -150,7 +192,6 @@ const Index = () => {
 
   const addMonth = (mes: MesType) => {
     setActiveMeses((prev) => [...prev, mes].sort((a, b) => MESES.indexOf(a) - MESES.indexOf(b)));
-    setNoPrazo((prev) => ({ ...prev, [mes]: prev[mes] ?? 0 }));
     setAddMonthOpen(false);
   };
 

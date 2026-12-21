@@ -18,6 +18,8 @@ export const SEGMENTOS = [
 export type SegmentoType = typeof SEGMENTOS[number];
 
 export interface DelayedOrder {
+  /** Id da linha no banco; ausente só em pedidos ainda não gravados. */
+  id?: number;
   numero: string;
   cliente: string;
   produto: string;

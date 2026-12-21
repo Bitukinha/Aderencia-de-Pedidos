@@ -3,19 +3,19 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { type DelayedOrder, MESES } from "@/data/orders";
+import { type DelayedOrder, MESES, type MesType } from "@/data/orders";
 
 interface Props {
   open: boolean;
   onClose: () => void;
-  onSave: (order: DelayedOrder) => void;
+  /** Devolve true se gravou; o formulário só fecha nesse caso. */
+  onSave: (order: DelayedOrder) => Promise<boolean>;
   order?: DelayedOrder | null;
   segmentos: string[];
 }
 
-const currentYear = new Date().getFullYear();
-
-const emptyOrder: DelayedOrder = {
+// Gerado a cada abertura: mês e ano começam no mês atual (antes era sempre Janeiro).
+const emptyOrder = (): DelayedOrder => ({
   numero: "",
   cliente: "",
   produto: "",
@@ -24,21 +24,38 @@ const emptyOrder: DelayedOrder = {
   dataEntregue: "",
   diasAtraso: 0,
   motivo: "",
-  mes: "Janeiro",
-  ano: currentYear,
+  mes: MESES[new Date().getMonth()],
+  ano: new Date().getFullYear(),
   segmento: "",
-};
+});
+
+/** Mês e ano de uma data "aaaa-mm-dd" do campo de data. */
+function mesAnoDaData(iso: string): { mes: MesType; ano: number } | null {
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(iso);
+  if (!m) return null;
+  const idx = Number(m[2]) - 1;
+  return idx >= 0 && idx < 12 ? { mes: MESES[idx], ano: Number(m[1]) } : null;
+}
 
 export function OrderFormDialog({ open, onClose, onSave, order, segmentos }: Props) {
   const [form, setForm] = useState<DelayedOrder>(emptyOrder);
+  const [salvando, setSalvando] = useState(false);
+  // Enquanto o usuário não escolher o mês à mão, ele acompanha a data prevista.
+  const [mesManual, setMesManual] = useState(false);
 
   useEffect(() => {
-    setForm(order ?? emptyOrder);
+    setForm(order ?? emptyOrder());
+    setMesManual(!!order);
+    setSalvando(false);
   }, [order, open]);
 
   const set = (field: keyof DelayedOrder, value: string | number) =>
     setForm((prev) => {
       const updated = { ...prev, [field]: value };
+      if (field === "dataPrevista" && !mesManual) {
+        const ma = mesAnoDaData(String(value));
+        if (ma) Object.assign(updated, ma);
+      }
       if ((field === "dataPrevista" || field === "dataEntregue") && updated.dataPrevista && updated.dataEntregue) {
         const prevista = new Date(updated.dataPrevista);
         const entregue = new Date(updated.dataEntregue);
@@ -49,11 +66,13 @@ export function OrderFormDialog({ open, onClose, onSave, order, segmentos }: Pro
       return updated;
     });
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.cliente || !form.produto || !form.dataPrevista) return;
-    onSave({ ...form, numero: form.numero.trim() || "SN" });
-    onClose();
+    if (salvando || !form.cliente || !form.produto || !form.dataPrevista) return;
+    setSalvando(true);
+    const ok = await onSave({ ...form, numero: form.numero.trim() || "SN" });
+    setSalvando(false);
+    if (ok) onClose();
   };
 
   const selectClass = "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2";
@@ -97,7 +116,14 @@ export function OrderFormDialog({ open, onClose, onSave, order, segmentos }: Pro
             </div>
             <div className="space-y-1.5">
               <Label>Mês</Label>
-              <select value={form.mes} onChange={(e) => set("mes", e.target.value)} className={selectClass}>
+              <select
+                value={form.mes}
+                onChange={(e) => {
+                  setMesManual(true);
+                  set("mes", e.target.value);
+                }}
+                className={selectClass}
+              >
                 {MESES.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
             </div>
@@ -134,7 +160,9 @@ export function OrderFormDialog({ open, onClose, onSave, order, segmentos }: Pro
 
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancelar</Button>
-            <Button type="submit">{order ? "Salvar" : "Incluir"}</Button>
+            <Button type="submit" disabled={salvando}>
+              {salvando ? "Salvando..." : order ? "Salvar" : "Incluir"}
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>
